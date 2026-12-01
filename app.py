@@ -11,6 +11,10 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda, RunnableParallel, RunnablePassthrough
 from langchain_ollama import ChatOllama
 
+# ============================================================
+# 1. PAGE CONFIGURATION
+# ============================================================
+
 st.set_page_config(page_title="GePeTto AI Lead Qualification", page_icon="🤖", layout="wide")
 st.title("🤖 GePeTto AI Lead Qualification")
 st.markdown("""
@@ -27,13 +31,23 @@ This prototype demonstrates how an open-source LLM pipeline can support the qual
 The solution combines form validation, parallel AI analysis, structured fact extraction from free text, evidence verification, transparent business rules, deterministic scoring, and AI-generated explanations and next actions.
 """)
 
-OLLAMA_MODELS = ["mistral", "llama3.1", "llama3.2", "qwen2.5"]
+# ============================================================
+# 2. LOAD CREDENTIALS AND INITIALIZE THE MODEL
+# ============================================================
+
+OLLAMA_MODELS = [
+    "mistral", 
+    "neural-chat", 
+    "llama3.2", 
+    "qwen2.5"]
+
+
 OLLAMA_BASE_URL = "http://localhost:11434"
 
 @st.cache_resource
 def initialize_llm(model_name: str = "mistral") -> ChatOllama:
     try:
-        return ChatOllama(model=model_name, base_url=OLLAMA_BASE_URL, temperature=0.1)
+        return ChatOllama(model=model_name, base_url=OLLAMA_BASE_URL, temperature=0.1)  # Low temperature for accuracy and consistency
     except Exception as error:
         raise RuntimeError(
             f"Could not connect to Ollama at {OLLAMA_BASE_URL}. Ensure Ollama is installed and running. "
@@ -51,6 +65,11 @@ except Exception as error:
     st.sidebar.error(f"Unable to connect to Ollama: {error}")
     st.warning("Ollama is not available. Install Ollama, run `ollama pull mistral`, then `ollama serve`, and refresh this page.")
     st.stop()
+
+# ============================================================
+# 3. CONSTANTS AND SCORING CONFIGURATION
+# ============================================================
+
 
 # Score totals: business 20 + contact 15 + demand 25 + timeframe 15 + completeness 10 + AI-extracted buying signals 15 = 100
 HIGH_VALUE_BUSINESS_TYPES = {"Hotel", "Restaurant", "Catering", "Office", "Healthcare", "Education"}
@@ -90,6 +109,10 @@ Do not recommend specific products unless a verified product catalogue is provid
 When information is missing, clearly identify it as missing.
 Return valid JSON only, without Markdown or explanatory text.
 """
+
+# ============================================================
+# 4. HELPER FUNCTIONS
+# ============================================================
 
 def safe_json_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2, default=str)
@@ -139,6 +162,10 @@ def flatten_missing_information(business_analysis: Dict[str, Any], demand_analys
         if item and item not in combined:
             combined.append(item)
     return combined
+
+# ============================================================
+# 5. LANGCHAIN PROMPTS
+# ============================================================
 
 business_fit_prompt = ChatPromptTemplate.from_messages([
     ("system", STRICT_CONTEXT + """
@@ -198,9 +225,17 @@ Return exactly this JSON structure:
     ("user", "Submitted free-text fields:\n{free_text_input}"),
 ])
 
+# ============================================================
+# 6. INDIVIDUAL LANGCHAIN CHAINS
+# ============================================================
+
 business_fit_chain = RunnableLambda(prepare_lead_for_prompt) | business_fit_prompt | llm | JsonOutputParser()
 demand_analysis_chain = RunnableLambda(prepare_lead_for_prompt) | demand_analysis_prompt | llm | JsonOutputParser()
 structured_fact_extraction_chain = RunnableLambda(prepare_free_text_for_extraction) | structured_fact_extraction_prompt | llm | JsonOutputParser()
+
+# ============================================================
+# 7. PARALLEL ANALYSIS
+# ============================================================
 
 parallel_analysis_chain = RunnableParallel({
     "business_analysis": business_fit_chain,
@@ -208,6 +243,11 @@ parallel_analysis_chain = RunnableParallel({
     "extracted_facts": structured_fact_extraction_chain,
     "lead": RunnablePassthrough(),
 })
+
+
+# ============================================================
+# 8. DETERMINISTIC LEAD SCORING
+# ============================================================
 
 def calculate_lead_score(analysis: Dict[str, Any]) -> Dict[str, Any]:
     lead = analysis["lead"]
@@ -217,20 +257,32 @@ def calculate_lead_score(analysis: Dict[str, Any]) -> Dict[str, Any]:
     total_score = 0
     score_breakdown = []
 
+    # --------------------------------------------------------
+    # A. BUSINESS TYPE FIT: MAXIMUM 20 POINTS
+    # --------------------------------------------------------
+
     business_type = lead.get("business_type")
     if business_type in HIGH_VALUE_BUSINESS_TYPES:
         points, reason = 20, f"{business_type} is included in the configured target business types."
     elif business_type == "Other":
-        points, reason = 10, "The business type requires manual validation."
+        points, reason = 8, "The business type requires manual validation."
     else:
         points, reason = 0, "The submitted business type is not currently included in the configured target business types."
     total_score += points
     score_breakdown.append({"criterion": "Business type fit", "points": points, "maximum": 20, "reason": reason})
 
+    # --------------------------------------------------------
+    # B. CONTACT RELEVANCE: MAXIMUM 15 POINTS
+    # --------------------------------------------------------
+
     role = lead.get("contact_role_category", "Other")
     points = RELEVANT_CONTACT_LEVELS.get(role, 5)
     total_score += points
     score_breakdown.append({"criterion": "Contact relevance", "points": points, "maximum": 15, "reason": f"Contact category selected: {role}."})
+
+    # --------------------------------------------------------
+    # C. DEMAND POTENTIAL: MAXIMUM 25 POINTS
+    # --------------------------------------------------------
 
     demand = lead.get("estimated_daily_demand", 0)
     if not isinstance(demand, (int, float)):
@@ -246,16 +298,28 @@ def calculate_lead_score(analysis: Dict[str, Any]) -> Dict[str, Any]:
     total_score += points
     score_breakdown.append({"criterion": "Demand potential", "points": points, "maximum": 25, "reason": reason, "submitted_interest": lead.get("product_interest", [])})
 
+    # --------------------------------------------------------
+    # D. PURCHASE TIMEFRAME: MAXIMUM 15 POINTS
+    # --------------------------------------------------------   
+
     timeframe = lead.get("purchase_timeframe", "Not yet defined")
     points = PURCHASE_TIMEFRAME_POINTS.get(timeframe, 0)
     total_score += points
     score_breakdown.append({"criterion": "Purchase timeframe", "points": points, "maximum": 15, "reason": f"Purchase timeframe selected: {timeframe}."})
+
+    # --------------------------------------------------------
+    # E. DATA COMPLETENESS: MAXIMUM 10 POINTS
+    # --------------------------------------------------------
 
     completed_fields = sum(1 for field in REQUIRED_FIELDS if has_value(lead.get(field)))
     points = round((completed_fields / len(REQUIRED_FIELDS)) * 10)
     total_score += points
     missing_form_fields = [field for field in REQUIRED_FIELDS if not has_value(lead.get(field))]
     score_breakdown.append({"criterion": "Form completeness", "points": points, "maximum": 10, "reason": f"{completed_fields} of {len(REQUIRED_FIELDS)} required fields completed.", "missing_fields": missing_form_fields})
+
+    # --------------------------------------------------------
+    # F. AI-extracted buying signals: MAXIMUM 15 POINTS
+    # --------------------------------------------------------
 
     buying_signal_points = 0
     validated_buying_signals = []
@@ -275,6 +339,11 @@ def calculate_lead_score(analysis: Dict[str, Any]) -> Dict[str, Any]:
     total_score += buying_signal_points
     reason = f"{len(validated_buying_signals)} supported buying signal or signals were extracted and verified." if validated_buying_signals else "No supported buying signals were identified in the submitted free-text fields."
     score_breakdown.append({"criterion": "Structured buying signals", "points": buying_signal_points, "maximum": 15, "reason": reason, "validated_signals": validated_buying_signals, "rejected_signals": rejected_buying_signals})
+
+
+    # --------------------------------------------------------
+    # G. QUALIFICATION STATUS
+    # --------------------------------------------------------
 
     missing_information = flatten_missing_information(business_analysis, demand_analysis)
     critical_missing = not has_value(lead.get("company_name")) or not has_value(lead.get("country")) or not has_value(lead.get("product_interest"))
@@ -299,6 +368,10 @@ def calculate_lead_score(analysis: Dict[str, Any]) -> Dict[str, Any]:
     return analysis
 
 scored_analysis_chain = parallel_analysis_chain | RunnableLambda(calculate_lead_score)
+
+# ============================================================
+# 9. FINAL SYNTHESIS PROMPT
+# ============================================================
 
 final_synthesis_prompt = ChatPromptTemplate.from_messages([
     ("system", STRICT_CONTEXT + """
@@ -336,7 +409,17 @@ def protect_deterministic_results(inputs: Dict[str, Any]) -> Dict[str, Any]:
     return final
 
 final_synthesis_generation_chain = RunnableLambda(prepare_final_synthesis_input) | final_synthesis_prompt | llm | JsonOutputParser()
+
+# ============================================================
+# 10. COMPLETE PIPELINE
+# ============================================================
+
 complete_lead_pipeline = scored_analysis_chain | RunnableParallel({"scored_analysis": RunnablePassthrough(), "final_result": final_synthesis_generation_chain}) | RunnableLambda(protect_deterministic_results)
+
+
+# ============================================================
+# 11. FORM VALIDATION
+# ============================================================
 
 def validate_lead_form(lead: Dict[str, Any]) -> List[str]:
     errors = []
@@ -350,6 +433,10 @@ def validate_lead_form(lead: Dict[str, Any]) -> List[str]:
     if not has_value(lead.get("product_interest")): errors.append("At least one area of interest must be selected.")
     if not lead.get("contact_consent"): errors.append("Consent to be contacted is required.")
     return errors
+
+# ============================================================
+# 12. STREAMLIT LEAD FORM
+# ============================================================
 
 st.divider()
 st.subheader("Lead information")
